@@ -12,13 +12,18 @@
 # What park does, in order:
 #   1. Records each selected nodegroup's scaling config, merging onto an
 #      existing record, so parking a parked cluster changes nothing.
-#   2. Stops the cluster-autoscaler from bringing the capacity back.
+#   2. Stops the cluster-autoscaler from bringing the capacity back. A full
+#      park waits until its pod is gone.
 #   3. Suspends CronJobs that would have nowhere to run.
 #   4. Sets the selected nodegroups to 0 and terminates their instances.
 #   5. Waits until the selection has no instances.
 #   6. With --delete-lbs: for each of the cluster's load balancers with no
 #      healthy targets, points its DNS records at the parked page, waits for
-#      Route53 to apply the change, then deletes the load balancer.
+#      Route53 to apply the change, then deletes the load balancer. It keeps one
+#      that no DNS record is found for.
+#
+# A read that fails is never taken for an empty answer. Before the first change
+# it stops the run. In step 6 it keeps the load balancer, and park exits 1.
 #
 # unpark reverses it, and points any record still on the parked page at the
 # load balancer the controller rebuilds. It then waits for pods to start, and
@@ -31,7 +36,7 @@ if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" = 4 ] && [ "${BA
   echo "eks-park needs bash 4.4 or later (this is $BASH_VERSION)" >&2; exit 2
 fi
 
-VERSION=1.1.2
+VERSION=1.1.3
 
 usage() {
   cat <<'EOF'
@@ -48,7 +53,7 @@ usage: eks-park <status|park|unpark|check> <cluster> [options]
                           the distribution whose comment is "Parked page for <zone>"
   --zone Z                only look for records in this hosted zone (repeatable)
   --allow-dangling        delete a load balancer even when one of its records has
-                          no parked page to go to
+                          no parked page to go to, or no record is found for it
   --skip-image-check      park: do not check that images can still be pulled
   --timeout SECONDS       how long to wait for instances, nodes and load
                           balancers (default: 600)
@@ -129,14 +134,30 @@ run() {
 # The record
 # ---------------------------------------------------------------------------
 
+# The raw parameter, or {} when it does not exist. That is the only error that
+# means "no record". Any other one, read as empty, would make park record zeros
+# over the sizes of a parked cluster.
+fetch_record() {
+  local err
+  if { err=$(awsr ssm get-parameter --name "$STATE_PARAM" \
+               --query Parameter.Value --output text 2>&1 >&3 3>&-); } 3>&1; then
+    return 0
+  fi
+  [[ "$err" == *"(ParameterNotFound)"* ]] || die "cannot read the record at $STATE_PARAM: $err"
+  echo '{}'
+}
+
+# Callers run this in $(...), where die ends only the subshell. Assign it alone
+# and add "|| exit 1". In a pipeline or a "for" list the failure is lost.
 read_state() {
   local v
-  if v=$(awsr ssm get-parameter --name "$STATE_PARAM" \
-           --query Parameter.Value --output text 2>/dev/null); then
-    jq -c . <<<"$v"
-  else
-    echo '{}'
-  fi
+  v=$(fetch_record) || exit 1
+  jq -cse '
+    def usable: type == "object" and (.parked != true or
+      ((.nodegroups | type) == "object" and all(.nodegroups[];
+        all(.minSize, .maxSize, .desiredSize; type == "number"))));
+    if length == 1 and (.[0] | usable) then .[0] else empty end' <<<"$v" 2>/dev/null \
+    || die "$STATE_PARAM is not a record eks-park can use. Read it, then fix or delete it."
 }
 
 write_state() {   # $1 = JSON
@@ -162,8 +183,9 @@ all_nodegroups() {
 # Callers run this in $(...) under set -e, so it must return 0 even when the
 # last nodegroup is not selected. A trailing "[[ ]] && echo" would not.
 selected_nodegroups() {
-  local ng
-  for ng in $(all_nodegroups); do
+  local ng ngs
+  ngs=$(all_nodegroups) || return 1
+  for ng in $ngs; do
     if [ -n "$ONLY" ]; then
       if [[ ",$ONLY," == *",$ng,"* ]]; then echo "$ng"; fi
     elif [ -n "$EXCEPT" ]; then
@@ -216,12 +238,38 @@ asg_has_ca_tag() {   # $1 = ASG
 # cluster-autoscaler given explicit --nodes flags is not affected by the tag.
 # ---------------------------------------------------------------------------
 
-find_autoscaler() {   # -> "namespace name replicas", or nothing
-  kc get deploy -A -o json 2>/dev/null | jq -r '
+find_autoscaler() {   # -> "namespace name replicas pod-selector", or nothing
+  kc get deploy -A -o json | jq -r '
     .items[]
     | select((.metadata.name | test("cluster-autoscaler"))
              or (.metadata.labels["app.kubernetes.io/name"] // "" | test("cluster-autoscaler")))
-    | "\(.metadata.namespace) \(.metadata.name) \(.spec.replicas // 1)"' | head -1
+    | (.spec.selector
+       | [(.matchLabels // {} | to_entries[] | "\(.key)=\(.value)"),
+          (.matchExpressions // [] | .[]
+           | if .operator == "In" then "\(.key) in (\(.values | join(",")))"
+             elif .operator == "NotIn" then "\(.key) notin (\(.values | join(",")))"
+             elif .operator == "Exists" then .key
+             else "!\(.key)" end)] | join(",")) as $selector
+    | "\(.metadata.namespace) \(.metadata.name) \(.spec.replicas // 1) \($selector)"' | head -1
+}
+
+# An autoscaler that is still running can raise a nodegroup that park just set to
+# 0. The Deployment's own count leaves out a pod that is still terminating, so
+# this looks at the pods. At the limit park stops: no nodegroup has changed yet,
+# and the record can undo what has. A failed read does not count as gone.
+AUTOSCALER_WAIT=$((TIMEOUT < 120 ? TIMEOUT : 120))
+
+wait_autoscaler_gone() {   # $1 = namespace, $2 = name, $3 = pod selector
+  local deadline=$((SECONDS + AUTOSCALER_WAIT)) left
+  while :; do
+    left=$(kc -n "$1" get pods -l "$3" -o json \
+      | jq '[.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed")] | length') || left=""
+    [ "$left" = 0 ] && break
+    [ $SECONDS -lt $deadline ] || die "after ${AUTOSCALER_WAIT}s, ${left:-an unknown number of} pod(s) of $1/$2 still there. No nodegroup changed, but the autoscaler is scaled to 0. Run park again to go on, or unpark to go back."
+    log "  waiting for $1/$2 to stop"
+    sleep 5
+  done
+  log "$1/$2 has stopped"
 }
 
 # ---------------------------------------------------------------------------
@@ -302,66 +350,82 @@ check_images() {   # $1 = comma list of parked nodegroups
 # The load balancers the cluster created. The AWS Load Balancer Controller tags
 # its own with elbv2.k8s.aws/cluster. The in-tree service controller tags its own
 # with kubernetes.io/cluster/<cluster>.
+#
+# The functions from here to point_record return non-zero when a read fails.
+# Each read checks its own result, because set -e is off inside $(...) and in
+# anything called with "||".
 cluster_lb_arns() {
-  {
-    awsr resourcegroupstaggingapi get-resources \
-      --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" \
-      --resource-type-filters elasticloadbalancing:loadbalancer \
-      --query 'ResourceTagMappingList[].ResourceARN' --output text
-    awsr resourcegroupstaggingapi get-resources \
-      --tag-filters "Key=kubernetes.io/cluster/$CLUSTER" \
-      --resource-type-filters elasticloadbalancing:loadbalancer \
-      --query 'ResourceTagMappingList[].ResourceARN' --output text
-  } | tr '\t' '\n' | sed '/^$/d' | sort -u
+  local ours intree
+  ours=$(awsr resourcegroupstaggingapi get-resources \
+    --tag-filters "Key=elbv2.k8s.aws/cluster,Values=$CLUSTER" \
+    --resource-type-filters elasticloadbalancing:loadbalancer \
+    --query 'ResourceTagMappingList[].ResourceARN' --output text) || return 1
+  intree=$(awsr resourcegroupstaggingapi get-resources \
+    --tag-filters "Key=kubernetes.io/cluster/$CLUSTER" \
+    --resource-type-filters elasticloadbalancing:loadbalancer \
+    --query 'ResourceTagMappingList[].ResourceARN' --output text) || return 1
+  printf '%s\n%s\n' "$ours" "$intree" | tr '\t' '\n' | sed '/^$/d' | sort -u
 }
 
-lb_is_controller_owned() {   # $1 = arn
-  [ "$(awsr resourcegroupstaggingapi get-resources --resource-arn-list "$1" \
+lb_is_controller_owned() {   # $1 = arn. Returns 2 when the tags cannot be read.
+  local n
+  n=$(awsr resourcegroupstaggingapi get-resources --resource-arn-list "$1" \
         --query "length(ResourceTagMappingList[0].Tags[?Key=='elbv2.k8s.aws/cluster'])" \
-        --output text)" != 0 ]
+        --output text) || return 2
+  [ "$n" != 0 ]
 }
 
-# "name dnsName canonicalZone" for an elbv2 ARN, or nothing when it no longer
-# exists. The tagging API can list a load balancer for a while after deletion.
+is_elbv2() { [[ "$1" == *":loadbalancer/app/"* || "$1" == *":loadbalancer/net/"* || "$1" == *":loadbalancer/gwy/"* ]]; }
+
+# "name dnsName canonicalZone", or nothing when the load balancer no longer
+# exists. The tagging API can list one for a while after deletion.
 lb_describe() {   # $1 = arn
-  if [[ "$1" == *":loadbalancer/app/"* || "$1" == *":loadbalancer/net/"* || "$1" == *":loadbalancer/gwy/"* ]]; then
-    awsr elbv2 describe-load-balancers --load-balancer-arns "$1" \
-      --query 'LoadBalancers[0].[LoadBalancerName,DNSName,CanonicalHostedZoneId]' \
-      --output text 2>/dev/null || true
+  local err call
+  if is_elbv2 "$1"; then
+    call=(elbv2 describe-load-balancers --load-balancer-arns "$1"
+          --query 'LoadBalancers[0].[LoadBalancerName,DNSName,CanonicalHostedZoneId]')
   else
-    awsr elb describe-load-balancers --load-balancer-names "${1##*/}" \
-      --query 'LoadBalancerDescriptions[0].[LoadBalancerName,DNSName,CanonicalHostedZoneNameID]' \
-      --output text 2>/dev/null || true
+    call=(elb describe-load-balancers --load-balancer-names "${1##*/}"
+          --query 'LoadBalancerDescriptions[0].[LoadBalancerName,DNSName,CanonicalHostedZoneNameID]')
   fi
+  if { err=$(awsr "${call[@]}" --output text 2>&1 >&3 3>&-); } 3>&1; then return 0; fi
+  [[ "$err" == *"(LoadBalancerNotFound)"* ]] && return 0
+  echo "$err" >&2
+  return 1
 }
 
+# Read as 0, a failure here would delete a load balancer that is in use.
 lb_healthy_targets() {   # $1 = arn
-  local total=0 tg n
-  if [[ "$1" != *":loadbalancer/app/"* && "$1" != *":loadbalancer/net/"* ]]; then
+  local total=0 tgs tg n
+  if ! is_elbv2 "$1"; then
     awsr elb describe-instance-health --load-balancer-name "${1##*/}" \
       --query "length(InstanceStates[?State=='InService'])" --output text
     return
   fi
-  for tg in $(awsr elbv2 describe-target-groups --load-balancer-arn "$1" \
-                --query 'TargetGroups[].TargetGroupArn' --output text); do
+  tgs=$(awsr elbv2 describe-target-groups --load-balancer-arn "$1" \
+          --query 'TargetGroups[].TargetGroupArn' --output text) || return 1
+  for tg in $tgs; do
     n=$(awsr elbv2 describe-target-health --target-group-arn "$tg" \
-          --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text)
-    total=$((total + ${n:-0}))
+          --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text) || return 1
+    [[ "$n" =~ ^[0-9]+$ ]] || return 1
+    total=$((total + n))
   done
   echo "$total"
 }
 
 # Hosted zones to search: the ones named with --zone, or every zone the
 # account has. Prints "id name" with the trailing dot dropped from the name.
+# Returns 3 when it printed the zones it found but a named one is missing.
 hosted_zones() {
-  local all
+  local all missing=0
   all=$(awsr route53 list-hosted-zones --output json \
-        | jq -r '.HostedZones[] | "\(.Id | sub("/hostedzone/"; "")) \(.Name | rtrimstr("."))"')
+        | jq -r '.HostedZones[] | "\(.Id | sub("/hostedzone/"; "")) \(.Name | rtrimstr("."))"') || return 1
   if [ ${#ZONES[@]} = 0 ]; then
     echo "$all"
   else
     local z
-    for z in "${ZONES[@]}"; do grep -E " ${z%.}$" <<<"$all" || warn "no hosted zone named $z"; done
+    for z in "${ZONES[@]}"; do grep -E " ${z%.}$" <<<"$all" || { warn "no hosted zone named $z"; missing=3; }; done
+    return "$missing"
   fi
 }
 
@@ -380,21 +444,26 @@ records_for() {   # $1 = load balancer DNS name, $2 = hosted_zones output
           | select(
               ((.AliasTarget.DNSName // "") | norm) == $t
               or (.Type == "CNAME" and ((.ResourceRecords // [])[0].Value // "" | norm) == $t))
-          | {zoneId: env.ZID, zone: env.ZONE, name: (.Name | gsub("\\\\052"; "*")), type: .Type}'
+          | {zoneId: env.ZID, zone: env.ZONE, name: (.Name | gsub("\\\\052"; "*")), type: .Type}' \
+      || return 1
   done <<<"$2"
 }
 
 # The parked page for a hosted zone: --parked-page when given, otherwise the
 # distribution whose comment is "Parked page for <zone>". Prints the CloudFront
 # domain, or nothing.
-DISTRIBUTIONS='[]'
+DISTRIBUTIONS='[]'; DISTRIBUTIONS_UNREAD=0
 load_distributions() {
   [ -z "$PARKED_PAGE" ] || return 0
-  # CloudFront is global. A partition without it (GovCloud) has no parked page
-  # to find, and --parked-page names one in the commercial partition instead.
-  DISTRIBUTIONS=$(aws cloudfront list-distributions --output json 2>/dev/null \
-    | jq -c '[.DistributionList.Items // [] | .[] | {comment: .Comment, domain: .DomainName}]' \
-    || echo '[]')
+  # CloudFront is global, but the GovCloud partition does not have it. There is
+  # no parked page to find there, and --parked-page names one in the commercial
+  # partition instead.
+  [[ "$REGION" != us-gov-* ]] || return 0
+  if ! DISTRIBUTIONS=$(aws cloudfront list-distributions --output json \
+      | jq -c '[.DistributionList.Items // [] | .[] | {comment: .Comment, domain: .DomainName}]'); then
+    warn "cannot list the CloudFront distributions"
+    DISTRIBUTIONS='[]'; DISTRIBUTIONS_UNREAD=1
+  fi
 }
 
 parked_page_for() {   # $1 = zone name
@@ -434,21 +503,27 @@ wait_insync() {   # $1 = change id
 # ---------------------------------------------------------------------------
 
 status() {
-  local state ng cfg asgs n lbs arn d
-  state=$(read_state)
+  local state ng ngs cfg asgs n lbs arn d healthy owned
+  state=$(read_state) || exit 1
   log "cluster $CLUSTER ($REGION), record $STATE_PARAM: $(jq -r 'if .parked == true then "PARKED since \(.parkedAt)" elif .parked == false then "unparked \(.unparkedAt // "")" else "none" end' <<<"$state")"
-  for ng in $(all_nodegroups); do
-    cfg=$(scaling_config "$ng")
-    mapfile -t asgs < <(nodegroup_asgs "$ng")
-    n=$(asg_instances "${asgs[@]}" | wc -l | tr -d ' ')
+  ngs=$(all_nodegroups) || die "cannot list the nodegroups of $CLUSTER"
+  for ng in $ngs; do
+    cfg=$(scaling_config "$ng") || die "cannot read the scaling config of $ng"
+    asgs=$(nodegroup_asgs "$ng") || die "cannot read the ASGs of $ng"
+    # shellcheck disable=SC2086
+    n=$(asg_instances $asgs | wc -l | tr -d ' ') || die "cannot read the instances of $ng"
     log "  $ng: min $(jq .minSize <<<"$cfg") max $(jq .maxSize <<<"$cfg") desired $(jq .desiredSize <<<"$cfg"), $n instance(s)$(jq -r --arg ng "$ng" 'if .nodegroups[$ng] then ", recorded desired \(.nodegroups[$ng].desiredSize)" else "" end' <<<"$state")"
   done
-  lbs=$(cluster_lb_arns)
+  lbs=$(cluster_lb_arns) || die "cannot list the load balancers of $CLUSTER"
   for arn in $lbs; do
-    d=$(lb_describe "$arn"); [ -n "$d" ] || continue
-    log "  load balancer $(cut -f1 <<<"$d"): $(lb_healthy_targets "$arn") healthy target(s)$(lb_is_controller_owned "$arn" || echo ', in-tree service')"
+    d=$(lb_describe "$arn") || { warn "cannot read load balancer ${arn##*:loadbalancer/}"; continue; }
+    [ -n "$d" ] || continue
+    healthy=$(lb_healthy_targets "$arn") || healthy=unknown
+    owned=0; lb_is_controller_owned "$arn" || owned=$?
+    case "$owned" in 0) owned="" ;; 1) owned=", in-tree service" ;; *) owned=", owner unknown" ;; esac
+    log "  load balancer $(cut -f1 <<<"$d"): $healthy healthy target(s)$owned"
   done
-  jq -r '.loadBalancers // [] | .[] | "  deleted at park: \(.name), \(.records | length) record(s)"' <<<"$state" \
+  jq -r '.loadBalancers // [] | .[] | "  in the record: load balancer \(.name), \(.records | length) DNS record(s)"' <<<"$state" \
     | while read -r line; do log "$line"; done
 }
 
@@ -457,8 +532,9 @@ status() {
 # ---------------------------------------------------------------------------
 
 park() {
-  local sel sel_csv state prior ng cfg asgs asg ca ns name replicas
-  sel=$(selected_nodegroups)
+  local sel sel_csv state prior ng cfg asg ca ns name replicas selector
+  local -A ng_asgs=()
+  sel=$(selected_nodegroups) || die "cannot list the nodegroups of $CLUSTER"
   [ -n "$sel" ] || die "no nodegroup matches the selection"
   sel_csv=$(paste -sd, - <<<"$sel")
   log "PARK $CLUSTER ($REGION): $(tr '\n' ' ' <<<"$sel")"
@@ -471,7 +547,8 @@ park() {
 
   # A record from a park that was undone describes nothing current. Only a
   # record of a park still in effect is merged onto.
-  prior=$(read_state | jq -c 'if .parked == true then . else {} end')
+  prior=$(read_state) || exit 1
+  prior=$(jq -c 'if .parked == true then . else {} end' <<<"$prior")
   state=$(jq -c --arg c "$CLUSTER" --arg v "$VERSION" --arg t "$(date -u +%FT%TZ)" '
     {nodegroups: {}, cronjobs: [], loadBalancers: []} + .
     | .parkedAt = (.parkedAt // $t) | .parked = true | .version = $v | .cluster = $c' <<<"$prior")
@@ -480,18 +557,19 @@ park() {
   # park recorded, whatever its size is now: parking set its minimum to 0, so a
   # live config that the autoscaler raised describes the park, not the original.
   for ng in $sel; do
+    ng_asgs[$ng]=$(nodegroup_asgs "$ng") || die "cannot read the ASGs of $ng"
     if [ "$(jq --arg ng "$ng" '.nodegroups[$ng] != null' <<<"$prior")" = true ]; then
       log "  $ng is in the record already; keeping the recorded config"
       continue
     fi
-    cfg=$(scaling_config "$ng")
+    cfg=$(scaling_config "$ng") || die "cannot read the scaling config of $ng"
     state=$(jq -c --arg ng "$ng" --argjson cfg "$cfg" '.nodegroups[$ng] = ($cfg + (.nodegroups[$ng].caTagAsgs // [] | {caTagAsgs: .}))' <<<"$state")
   done
 
   # 2. Cluster-autoscaler.
-  ca=$(find_autoscaler)
+  ca=$(find_autoscaler) || die "cannot list the Deployments to find the cluster-autoscaler"
   if [ -n "$ca" ]; then
-    read -r ns name replicas <<<"$ca"
+    read -r ns name replicas selector <<<"$ca"
     if is_full_park; then
       if [ "$replicas" != 0 ]; then
         state=$(jq -c --arg ns "$ns" --arg n "$name" --argjson r "$replicas" \
@@ -499,7 +577,7 @@ park() {
       fi
     else
       for ng in $sel; do
-        for asg in $(nodegroup_asgs "$ng"); do
+        for asg in ${ng_asgs[$ng]}; do
           asg_has_ca_tag "$asg" || continue
           state=$(jq -c --arg ng "$ng" --arg a "$asg" \
             '.nodegroups[$ng].caTagAsgs = ((.nodegroups[$ng].caTagAsgs // []) + [$a] | unique)' <<<"$state")
@@ -509,9 +587,10 @@ park() {
   fi
 
   # 3. CronJobs.
-  local surviving cj
-  surviving=$(surviving_node_labels "$sel_csv")
-  for cj in $(cronjobs_to_suspend "$surviving"); do
+  local surviving suspend cj
+  surviving=$(surviving_node_labels "$sel_csv") || die "cannot list the nodes"
+  suspend=$(cronjobs_to_suspend "$surviving") || die "cannot list the CronJobs"
+  for cj in $suspend; do
     state=$(jq -c --arg cj "$cj" '.cronjobs = (.cronjobs + [$cj] | unique)' <<<"$state")
   done
 
@@ -523,7 +602,10 @@ park() {
   if [ -n "$ca" ]; then
     if is_full_park; then
       log "scaling $ns/$name to 0"
-      run kc -n "$ns" scale deploy "$name" --replicas=0 >/dev/null
+      run kc -n "$ns" scale deploy "$name" --replicas=0 >/dev/null \
+        || die "could not stop $ns/$name. No nodegroup changed. Run park again."
+      if [ "$DRY" = 1 ]; then log "DRY: wait until $ns/$name has no pod"
+      else wait_autoscaler_gone "$ns" "$name" "$selector"; fi
     else
       for asg in $(jq -r '.nodegroups[].caTagAsgs // [] | .[]' <<<"$state"); do
         log "removing $CA_TAG from $asg"
@@ -546,8 +628,7 @@ park() {
     log "nodegroup $ng -> min 0, desired 0 (max $(jq .maxSize <<<"$cfg"))"
     run awsr eks update-nodegroup-config --cluster-name "$CLUSTER" --nodegroup-name "$ng" \
       --scaling-config "minSize=0,maxSize=$(jq .maxSize <<<"$cfg"),desiredSize=0" >/dev/null
-    mapfile -t asgs < <(nodegroup_asgs "$ng")
-    all_asgs+=("${asgs[@]}")
+    for asg in ${ng_asgs[$ng]}; do all_asgs+=("$asg"); done
   done
   ids=$(asg_instances "${all_asgs[@]}" | tr '\n' ' ')
   if [ -n "${ids// /}" ]; then
@@ -559,8 +640,10 @@ park() {
   if [ "$DRY" = 1 ]; then
     # With the nodes still up every target is healthy, so this shows which load
     # balancers and records are in play rather than what a real park deletes.
-    [ "$DELETE_LBS" = 1 ] && park_lbs
+    local unread=0
+    [ "$DELETE_LBS" != 1 ] || park_lbs "$state" || unread=1
     log "DRY RUN: nothing changed"
+    [ "$unread" = 0 ] || die "the load balancer step could not read everything it needs (see above)"
     return 0
   fi
 
@@ -576,32 +659,98 @@ park() {
   log "PARKED: no instances in the selection"
 
   # 6. Load balancers.
-  [ "$DELETE_LBS" = 1 ] && park_lbs
-  return 0
+  [ "$DELETE_LBS" != 1 ] || park_lbs "$state" \
+    || die "the nodes are parked, but the load balancer step did not finish. Fix the cause above and run park again. It keeps the recorded sizes."
 }
 
-park_lbs() {
-  local zones arn d name dns healthy records rec zone page failed kept=0 removed=0
-  zones=$(hosted_zones)
+# Returns 1 when a read or a change failed. That load balancer is kept, and the
+# others still get their turn. Called with "||", so set -e is off in here.
+#
+# The record comes from park and is not read again: a second read could fail
+# after DNS had moved, and unpark would not know about it.
+park_lbs() {   # $1 = the record that park wrote
+  local state="$1" next arns zones zones_read=0 arn d name dns owned healthy records found recorded
+  local rec zone page failed kept=0 removed=0 errors=0
+  arns=$(cluster_lb_arns) || { warn "cannot list the cluster's load balancers; none deleted"; return 1; }
+  zones=$(hosted_zones) || zones_read=$?
+  if [ "$zones_read" != 0 ] && [ "$zones_read" != 3 ]; then
+    warn "cannot list the hosted zones; no load balancer deleted"; return 1
+  fi
   load_distributions
-  for arn in $(cluster_lb_arns); do
-    d=$(lb_describe "$arn"); [ -n "$d" ] || continue
+  for arn in $arns; do
+    if ! d=$(lb_describe "$arn"); then
+      warn "keeping ${arn##*:loadbalancer/}: cannot read it"
+      kept=$((kept + 1)); errors=$((errors + 1)); continue
+    fi
+    [ -n "$d" ] || continue
     read -r name dns _ <<<"$d"
+    if [ -z "$dns" ]; then
+      warn "keeping ${arn##*:loadbalancer/}: cannot read its DNS name"
+      kept=$((kept + 1)); errors=$((errors + 1)); continue
+    fi
+
+    # The in-tree service controller runs in the control plane, which a park
+    # does not stop. It would recreate this load balancer at once.
+    owned=0; lb_is_controller_owned "$arn" || owned=$?
+    if [ "$owned" = 1 ]; then
+      log "keeping $name: an in-tree Service owns it, and the control plane recreates it"
+      kept=$((kept + 1)); continue
+    elif [ "$owned" != 0 ]; then
+      warn "keeping $name: cannot read its tags"
+      kept=$((kept + 1)); errors=$((errors + 1)); continue
+    fi
+
+    if ! records=$(records_for "$dns" "$zones"); then
+      warn "keeping $name: cannot read the DNS records in every zone"
+      kept=$((kept + 1)); errors=$((errors + 1)); continue
+    fi
+    found=$(jq -sc length <<<"$records")
+    # Records an earlier run moved off this load balancer are in the record.
+    recorded=$(jq --arg n "$name" '[.loadBalancers[]? | select(.name == $n) | .records[]] | length' <<<"$state")
 
     # Ask the load balancer, not the selection. A partial park can leave a
     # nodegroup up behind a load balancer it shares with a parked one.
-    # The in-tree service controller runs in the control plane, which a park
-    # does not stop. It would recreate this load balancer at once.
-    if ! lb_is_controller_owned "$arn"; then
-      log "keeping $name: an in-tree Service owns it, and the control plane recreates it"
-      kept=$((kept + 1)); continue
+    if ! healthy=$(lb_healthy_targets "$arn"); then
+      warn "keeping $name: cannot read its target health, so it counts as in use"
+      kept=$((kept + 1)); errors=$((errors + 1)); continue
     fi
-    records=$(records_for "$dns" "$zones")
-    healthy=$(lb_healthy_targets "$arn")
     if [ "$healthy" != 0 ]; then
-      log "keeping $name: $healthy healthy target(s), $(jq -sc length <<<"$records") record(s)"
+      log "keeping $name: $healthy healthy target(s), $found record(s)"
+      if [ "$DRY" = 1 ] && [ "$found$recorded" = 00 ] && [ "$ALLOW_DANGLING" != 1 ]; then
+        warn "no DNS record found for $name. Without --allow-dangling, park keeps it even when it has no healthy targets."
+      fi
       kept=$((kept + 1)); continue
     fi
+
+    # No record found does not mean no hostname: the zone can be in another
+    # account or with another DNS provider. Deleting would break that hostname,
+    # and keeping a load balancer that has none costs only its hourly price.
+    if [ "$found$recorded" = 00 ]; then
+      if [ "$ALLOW_DANGLING" != 1 ]; then
+        warn "keeping $name: no DNS record found for $dns in the hosted zones searched. A hostname in another account or DNS provider would break (--allow-dangling to delete anyway)"
+        kept=$((kept + 1)); continue
+      fi
+      warn "no DNS record found for $name; deleting it because of --allow-dangling"
+    fi
+    if [ "$zones_read" = 3 ] && [ "$ALLOW_DANGLING" != 1 ]; then
+      warn "keeping $name: a zone named with --zone was not found, so its records are unknown (--allow-dangling to delete anyway)"
+      kept=$((kept + 1)); continue
+    fi
+    if [ "$found" != 0 ] && [ "$DISTRIBUTIONS_UNREAD" = 1 ]; then
+      warn "keeping $name: cannot look up a parked page for its records (--parked-page names one)"
+      kept=$((kept + 1)); errors=$((errors + 1)); continue
+    fi
+
+    # Recorded before DNS changes, so unpark can move the records back even if
+    # this run stops right after. Records an earlier run saved stay.
+    next=$(jq -c --arg n "$name" --arg d "$dns" --argjson r "$(jq -sc . <<<"$records")" '
+      ([.loadBalancers[]? | select(.name == $n) | .records[]] + $r | unique) as $all
+      | .loadBalancers = ([.loadBalancers[]? | select(.name != $n)] + [{name: $n, dnsName: $d, records: $all}])' <<<"$state")
+    if [ -z "$next" ] || ! write_state "$next"; then
+      warn "keeping $name: cannot write the record"
+      kept=$((kept + 1)); errors=$((errors + 1)); continue
+    fi
+    state=$next
 
     failed=0
     while read -r rec; do
@@ -620,19 +769,16 @@ park_lbs() {
       kept=$((kept + 1)); continue
     fi
 
-    # Recorded before the delete, so unpark can find the records again even if
-    # this run stops right after.
-    local state
-    state=$(read_state)
-    state=$(jq -c --arg n "$name" --arg d "$dns" --argjson r "$(jq -sc . <<<"$records")" '
-      .loadBalancers = ([.loadBalancers[] | select(.name != $n)] + [{name: $n, dnsName: $d, records: $r}])' <<<"$state")
-    write_state "$state"
-
-    log "deleting $name ($(jq -sc length <<<"$records") record(s) moved)"
-    run awsr elbv2 delete-load-balancer --load-balancer-arn "$arn"
-    removed=$((removed + 1))
+    log "deleting $name ($((found - failed)) record(s) moved)"
+    if run awsr elbv2 delete-load-balancer --load-balancer-arn "$arn"; then
+      removed=$((removed + 1))
+    else
+      warn "could not delete $name"
+      kept=$((kept + 1)); errors=$((errors + 1))
+    fi
   done
   log "load balancers: $removed deleted, $kept kept"
+  [ "$errors" = 0 ]
 }
 
 # ---------------------------------------------------------------------------
@@ -641,7 +787,7 @@ park_lbs() {
 
 unpark() {
   local state ng mn mx ds asg want ready deadline
-  state=$(read_state)
+  state=$(read_state) || exit 1
   [ "$(jq -r '.parked // empty' <<<"$state")" = true ] || die "no park recorded at $STATE_PARAM"
   log "UNPARK $CLUSTER ($REGION) from $STATE_PARAM"
 
@@ -658,9 +804,10 @@ unpark() {
   done
 
   # A CronJob deleted while parked is not an error. It is no longer anyone's to resume.
-  local cj
+  # One that cannot be read is not taken for deleted: it would stay suspended.
+  local cj found
   for cj in $(jq -r '.cronjobs[]?' <<<"$state"); do
-    if kc -n "${cj%%/*}" get cronjob "${cj##*/}" >/dev/null 2>&1; then
+    if ! found=$(kc -n "${cj%%/*}" get cronjob "${cj##*/}" --ignore-not-found -o name) || [ -n "$found" ]; then
       log "resuming cronjob $cj"
       run kc -n "${cj%%/*}" patch cronjob "${cj##*/}" --type merge -p '{"spec":{"suspend":false}}' >/dev/null \
         || warn "could not resume $cj"
@@ -697,7 +844,6 @@ unpark() {
 
   unpark_lbs "$state" || die "DNS not restored. Run unpark again once the load balancers exist."
 
-  state=$(read_state)
   write_state "$(jq -c --arg t "$(date -u +%FT%TZ)" '.parked = false | .unparkedAt = $t | .loadBalancers = []' <<<"$state")"
   log "UNPARKED: $CLUSTER"
   if [ "$NO_CHECK" = 1 ]; then
@@ -724,8 +870,6 @@ unpark() {
 # ---------------------------------------------------------------------------
 
 POD_SETTLE="${POD_SETTLE_ARG:-300}"
-
-pods_json() { kc get pods -A -o json 2>/dev/null || echo '{"items":[]}'; }
 
 # ns/name<TAB>reason lines for pods that will not start on their own.
 stuck_pods() {   # stdin = pods JSON
@@ -760,7 +904,14 @@ starting_pods() {   # stdin = pods JSON
 check_pods() {
   local deadline=$((SECONDS + POD_SETTLE)) pods stuck starting
   while :; do
-    pods=$(pods_json)
+    # The API can drop out for a moment after an unpark, so a failed read is
+    # tried again. No answer by the deadline is a failure, not an empty cluster.
+    if ! pods=$(kc get pods -A -o json); then
+      [ $SECONDS -lt $deadline ] || die "cannot list the pods, so whether they started is unknown. Run \"eks-park check\" again."
+      log "  cannot list the pods; trying again"
+      sleep 15
+      continue
+    fi
     stuck=$(stuck_pods <<<"$pods")
     # A stuck pod is also not running. Waiting longer changes nothing for it.
     starting=$(starting_pods <<<"$pods" \
