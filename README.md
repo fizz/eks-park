@@ -56,7 +56,7 @@ When something should run between unpark and the check, for example a step that 
 
 ## Running it from GitHub Actions
 
-[`examples/github-actions/park.yml`](examples/github-actions/park.yml) is a dispatch-only workflow with `status`, `park` and `unpark`, and a dry run by default. With it, anyone with write access to the repo can unpark the cluster. It runs one job at a time per cluster, so a park and an unpark cannot race.
+[`examples/github-actions/park.yml`](examples/github-actions/park.yml) is a dispatch-only workflow with `status`, `park` and `unpark`, and a dry run by default. With it, anyone with write access to the repo can unpark the cluster. It runs one job at a time per cluster, so a park and an unpark cannot race. It checks out `eks-park` at a full commit SHA, so a change here reaches you only when you change that line.
 
 The role it assumes needs two grants:
 

@@ -49,7 +49,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Get eks-park
+        uses: actions/checkout@v4
+        with:
+          repository: fizz/eks-park
+          ref: 8dbc56f9d6bf39f7ea41c6fcac3b0d5984c5ccef # v1.1.2
+          path: .eks-park
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -70,4 +75,4 @@ jobs:
           # would only invite a mismatch.
           if [ "$ACTION" = park ] && [ -n "$ONLY" ]; then args+=(--only "$ONLY"); fi
           if [ "$ACTION" != status ] && [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
-          ./eks-park "${args[@]}"
+          .eks-park/eks-park "${args[@]}"
