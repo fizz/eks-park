@@ -15,19 +15,21 @@ cat > "$work/bin/aws" <<'STUB'
 args="$*"
 case "$args" in
   *"ssm get-parameter"*)
-    [ -s "$STUB_RECORD" ] || exit 254
+    [ -s "$STUB_RECORD" ] || { echo "An error occurred (ParameterNotFound) when calling the GetParameter operation: " >&2; exit 254; }
     cat "$STUB_RECORD" ;;
   *"eks list-nodegroups"*) echo "workers" ;;
   *"eks describe-nodegroup"*"scalingConfig"*) cat "$STUB_SCALING" ;;
   *"eks describe-nodegroup"*"autoScalingGroups"*) echo "asg-workers" ;;
-  *) : ;;
+  *"autoscaling describe-auto-scaling-groups"*) : ;;
+  *) echo "stub: unexpected call: aws $args" >&2; exit 99 ;;
 esac
 STUB
 cat > "$work/bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
 case "$*" in
   *"get nodes"*|*"get cronjobs"*|*"get deploy"*) echo '{"items":[]}' ;;
-  *) : ;;
+  *"get --raw /readyz"*) : ;;
+  *) echo "stub: unexpected call: kubectl $*" >&2; exit 99 ;;
 esac
 STUB
 chmod +x "$work/bin/aws" "$work/bin/kubectl"
