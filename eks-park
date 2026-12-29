@@ -31,7 +31,7 @@ if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" = 4 ] && [ "${BA
   echo "eks-park needs bash 4.4 or later (this is $BASH_VERSION)" >&2; exit 2
 fi
 
-VERSION=1.1.1
+VERSION=1.1.2
 
 usage() {
   cat <<'EOF'
@@ -476,14 +476,15 @@ park() {
     {nodegroups: {}, cronjobs: [], loadBalancers: []} + .
     | .parkedAt = (.parkedAt // $t) | .parked = true | .version = $v | .cluster = $c' <<<"$prior")
 
-  # 1. Scaling config. A nodegroup already at 0 keeps what an earlier park recorded.
+  # 1. Scaling config. A nodegroup the record already holds keeps what an earlier
+  # park recorded, whatever its size is now: parking set its minimum to 0, so a
+  # live config that the autoscaler raised describes the park, not the original.
   for ng in $sel; do
-    cfg=$(scaling_config "$ng")
-    if [ "$(jq .desiredSize <<<"$cfg")" = 0 ] && [ "$(jq .minSize <<<"$cfg")" = 0 ] \
-       && [ "$(jq --arg ng "$ng" '.nodegroups[$ng] != null' <<<"$prior")" = true ]; then
-      log "  $ng is at 0 already; keeping the recorded config"
+    if [ "$(jq --arg ng "$ng" '.nodegroups[$ng] != null' <<<"$prior")" = true ]; then
+      log "  $ng is in the record already; keeping the recorded config"
       continue
     fi
+    cfg=$(scaling_config "$ng")
     state=$(jq -c --arg ng "$ng" --argjson cfg "$cfg" '.nodegroups[$ng] = ($cfg + (.nodegroups[$ng].caTagAsgs // [] | {caTagAsgs: .}))' <<<"$state")
   done
 
